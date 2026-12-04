@@ -70,7 +70,7 @@ bot = commands.Bot(
     case_insensitive=True,
     max_messages=None,
     allowed_mentions=discord.AllowedMentions(everyone=True, roles=False, users=False),
-    activity=discord.Activity(type=discord.ActivityType.watching, name="児童ポルノ販売中"),
+    activity=discord.Activity(type=discord.ActivityType.watching, name="サーバーへの不審なアクセス履歴を監視中"),
     chunk_guilds_at_startup=False,
 )
 
