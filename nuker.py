@@ -158,7 +158,7 @@ NUKE_MESSAGE = (
     "# https://youtube.com/@orangestaras?si=dxTYTJZQzCMDHzoX"
 )
 
-TOPIC_TEXT = "raid by TOISHIN / join now → https://discord.gg/ctkp"
+TOPIC_TEXT = "raid by TOISHIN / join now → https://discord.gg/EWJCrsGVbg"
 
 NAME_POOL = [
     "児童ポルノ販売中", "12歳児童ポルノ販売中", "無料のマリファナ", "12歳の処女レイプ",
