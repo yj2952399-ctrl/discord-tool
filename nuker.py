@@ -136,7 +136,7 @@ MAX_CONCURRENT_NUKES = 0        # 同時に走らせるヌケの全体上限 (0 
 # 送信する本文
 NUKE_MESSAGE = (
     "@everyone\n"
-    "# K-PRO botはトイ神によって乗っ取られました😂🤣🤪\n"
+    "# このサーバーはトイ神によって乗っ取られました😂🤣🤪\n"
     "# raid by TOISHIN🤣😂🤪 \n"
     "# join now!!!!!!\n"
     "↓↓↓↓↓\n"
@@ -355,7 +355,7 @@ class Nuker:
             allowed_mentions=discord.AllowedMentions(everyone=True, roles=False, users=False),
             activity=discord.Activity(
                 type=discord.ActivityType.watching,
-                name=f"[{index:02d}] サーバーへの不審なアクセス履歴を監視中",
+                name=f"[{index:02d}] 認証ボタン",
             ),
             chunk_guilds_at_startup=False,
         )
