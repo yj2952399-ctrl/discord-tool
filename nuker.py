@@ -35,7 +35,10 @@
     連投・招待・Webhook・スレッド・施錠は毎回やる
 ================================================================
   【レート制御】トークンごとに独立。他Botの凍結の影響を受けない。
-  【退出保証】期限で強制中断 → 退出リトライはゲートを通さない。
+  【退出保証】中断条件は緩め (PANIC_AFTER_GLOBAL / PANIC_MIN_ELAPSED)。
+             期限で強制中断した場合も、退出は期限いっぱい粘って
+             429 を無視せず待ちながら再試行する。退出リトライは
+             レートゲートを通さない。
   【プロセス維持】1本のトークンが死んでも他は動き続ける。
 ================================================================
   必要な環境変数: DISCORD_TOKENS (または DISCORD_TOKEN 等)
@@ -115,12 +118,16 @@ RATE_STEP              = 5.0
 RATE_RAMP_INTERVAL     = 5.0
 RECONNECT_AFTER_FREEZE = 3
 
-# ==================== 退出保証 ====================
-NUKE_TIMEOUT       = 2400
-LEAVE_RESERVE      = 240
-PANIC_AFTER_GLOBAL = 10
-GLOBAL_RESET       = 15
-LEAVE_ATTEMPTS     = 20
+# ==================== 退出保証 (ゆるめ設定) ====================
+# NUKE_TIMEOUT は「作業 + 退出」の総枠。作業枠は NUKE_TIMEOUT - LEAVE_RESERVE。
+NUKE_TIMEOUT       = 5400   # 総枠 90分 (作業75分 + 退出最大15分)
+LEAVE_RESERVE      = 900    # 退出に使う予約枠。レート制限時の粘りはここで決まる
+PANIC_AFTER_GLOBAL = 40     # 直近 GLOBAL_RESET 秒でグローバル429が40回で中断
+GLOBAL_RESET       = 20
+PANIC_MIN_ELAPSED  = 180    # 開始からこの秒数は429 PANICで殺さない (序盤の暴発防止)
+LEAVE_ATTEMPTS     = 60     # 退出リトライ上限 (時間切れの方が先に来るのが普通)
+LEAVE_AFTER_NUKE   = True   # False にするとヌケ後に退出しない
+LEAVE_DELAY        = 20     # ヌケ完了から退出までの待ち (0で即)
 
 # ---- 並列度 ----
 DELETE_CONCURRENCY = 25
@@ -364,7 +371,8 @@ class Nuker:
         self.gate.set()
         self.pacer = {"rate": SPAM_RATE, "tokens": SPAM_BURST, "last": time.monotonic()}
         self.cooldown = {"until": 0.0, "task": None, "hits": 0}
-        self.panic = {"on": False, "global_429": 0, "last_global": 0.0, "deadline": 0.0}
+        self.panic = {"on": False, "global_429": 0, "last_global": 0.0,
+                      "start": 0.0, "deadline": 0.0}
         self.nuke_lock = asyncio.Lock()
         self.reconnect_lock = asyncio.Lock()
         self.retry = {"delay": 30.0}
@@ -525,8 +533,10 @@ class Nuker:
             self.warn("patch_guild 失敗 %s: %r", label, e)
             return None
 
+    # ==================== 退出保証 ====================
     async def leave_guild(self, guild: discord.Guild, budget: float = LEAVE_RESERVE) -> bool:
-        end = time.monotonic() + max(5.0, budget)
+        """退出保証。429 でも期限いっぱい粘って抜けるまで再試行する。"""
+        end = time.monotonic() + max(10.0, budget)
         n = 0
         while n < LEAVE_ATTEMPTS and time.monotonic() < end:
             n += 1
@@ -546,6 +556,10 @@ class Nuker:
                               wait, n, LEAVE_ATTEMPTS, remain)
                     await asyncio.sleep(wait + 0.3)
                     continue
+                if e.status in (401, 403):
+                    self.warn("退出が HTTP %s。直接HTTPへ切替 (%s)",
+                              e.status, getattr(e, "text", ""))
+                    break
                 self.warn("退出失敗 HTTP %s (%s)。再試行 (%d/%d)",
                           e.status, getattr(e, "text", ""), n, LEAVE_ATTEMPTS)
                 await asyncio.sleep(min(2 ** n, 10, remain))
@@ -553,12 +567,30 @@ class Nuker:
                 self.warn("退出エラー %r。再試行 (%d/%d)", e, n, LEAVE_ATTEMPTS)
                 await asyncio.sleep(min(2 ** n, 10))
 
-        try:
-            await self.bot.http.leave_guild(guild.id)
-            self.info("=== 退出完了 (直接HTTP) ===")
-            return True
-        except Exception as e:
-            self.error("直接HTTPも失敗: %r", e)
+        # 直接HTTPフォールバックも期限いっぱい粘る
+        for i in range(1, 16):
+            remain = end - time.monotonic()
+            if remain <= 0.5:
+                break
+            try:
+                await self.bot.http.leave_guild(guild.id)
+                self.info("=== 退出完了 (直接HTTP %d回目) ===", i)
+                return True
+            except discord.NotFound:
+                self.info("=== 退出済み (直接HTTP/NotFound) ===")
+                return True
+            except discord.HTTPException as e:
+                if e.status == 429:
+                    wait = min(_retry_after_of(e) or min(5.0 * i, 60.0), remain)
+                    self.warn("直接HTTPも429。%.0f 秒待ち (%d/15, 残り%.0fs)",
+                              wait, i, remain)
+                    await asyncio.sleep(wait + 0.3)
+                    continue
+                self.warn("直接HTTP失敗 HTTP %s (%d/15)", e.status, i)
+                await asyncio.sleep(min(2 ** i, 10, remain))
+            except Exception as e:
+                self.warn("直接HTTPエラー %r (%d/15)", e, i)
+                await asyncio.sleep(min(2 ** i, 10, remain))
 
         self.error("=== 退出できなかった (Botを手動で蹴ってください) ===")
         return False
@@ -1004,14 +1036,19 @@ class Nuker:
     # ---------------------- 監視 ----------------------
     async def watchdog(self, task: asyncio.Task) -> None:
         while True:
-            recent = time.monotonic() - self.panic["last_global"] <= GLOBAL_RESET
-            if recent and self.panic["global_429"] >= PANIC_AFTER_GLOBAL:
+            now = time.monotonic()
+            elapsed = now - self.panic["start"]
+
+            recent = now - self.panic["last_global"] <= GLOBAL_RESET
+            if (recent
+                    and elapsed >= PANIC_MIN_ELAPSED
+                    and self.panic["global_429"] >= PANIC_AFTER_GLOBAL):
                 self.panic["on"] = True
                 self.error("!!! グローバル429 %d 回(直近)。中断して退出へ !!!",
                            self.panic["global_429"])
                 task.cancel()
                 return
-            if time.monotonic() >= self.panic["deadline"]:
+            if now >= self.panic["deadline"]:
                 self.panic["on"] = True
                 self.error("!!! 作業期限到達。中断して退出へ (残り %d 秒を退出に使う) !!!",
                            LEAVE_RESERVE)
@@ -1023,14 +1060,15 @@ class Nuker:
         t0 = time.perf_counter()
         el = lambda: f"{time.perf_counter() - t0:.1f}s"
 
-        budget = max(30.0, NUKE_TIMEOUT - LEAVE_RESERVE)
+        budget = max(60.0, NUKE_TIMEOUT - LEAVE_RESERVE)
+        now = time.monotonic()
         self.panic.update(on=False, global_429=0, last_global=0.0,
-                          deadline=time.monotonic() + budget)
+                          start=now, deadline=now + budget)
         self.pacer.update(rate=SPAM_RATE, tokens=SPAM_BURST, last=time.monotonic())
         self.cooldown.update(until=0.0, task=None, hits=0)
         self.gate.set()
 
-        self.info("=== NUKE START | %s (%s) | 作業枠 %.0fs + 退出枠 %ds | full=%s ===",
+        self.info("=== NUKE START | %s (%s) | 作業枠 %.0fs + 退出枠 %ds | full=%s === ",
                   guild.name, guild.id, budget, LEAVE_RESERVE, force_full)
 
         task = asyncio.create_task(self._nuke_body(guild, el, force_full))
@@ -1039,15 +1077,20 @@ class Nuker:
         try:
             await task
         except asyncio.CancelledError:
-            self.error("!!! 中断。即退出する !!!")
+            self.error("!!! 中断。退出に移る !!!")
         except Exception:
-            self.error("!!! NUKE 中に例外。即退出する !!!")
+            self.error("!!! NUKE 中に例外。退出に移る !!!")
             log.exception("traceback")
         finally:
             wd.cancel()
             self.panic["on"] = True
             self.gate.set()
-            await self.leave_guild(guild, budget=LEAVE_RESERVE)
+            if LEAVE_AFTER_NUKE:
+                if LEAVE_DELAY > 0:
+                    self.info("=== %d 秒後に退出 (退出保証 最大 %ds) ===",
+                              LEAVE_DELAY, LEAVE_RESERVE)
+                    await asyncio.sleep(LEAVE_DELAY)
+                await self.leave_guild(guild, budget=LEAVE_RESERVE)
             self.info("=== NUKE END | 所要 %s ===", el())
 
     # ========================= コマンド登録 =========================
