@@ -35,10 +35,10 @@
     連投・招待・Webhook・スレッド・施錠は毎回やる
 ================================================================
   【レート制御】トークンごとに独立。他Botの凍結の影響を受けない。
-  【退出保証】中断条件は緩め (PANIC_AFTER_GLOBAL / PANIC_MIN_ELAPSED)。
-             期限で強制中断した場合も、退出は期限いっぱい粘って
-             429 を無視せず待ちながら再試行する。退出リトライは
-             レートゲートを通さない。
+  【退出保証】
+    - 通常時: 期限で中断 → 退出リトライはレートゲートを通さない
+    - デプロイ落ち / SIGTERM / 異常終了時: イベントループを介さず
+      同期HTTP (urllib) で直接退出する。ループが死んでいても抜ける
   【プロセス維持】1本のトークンが死んでも他は動き続ける。
 ================================================================
   必要な環境変数: DISCORD_TOKENS (または DISCORD_TOKEN 等)
@@ -46,11 +46,16 @@
 """
 
 import asyncio
+import atexit
 import logging
 import os
 import random
 import re
+import signal
+import threading
 import time
+import urllib.error
+import urllib.request
 
 import aiohttp
 import discord
@@ -129,12 +134,16 @@ LEAVE_ATTEMPTS     = 60     # 退出リトライ上限 (時間切れの方が先
 LEAVE_AFTER_NUKE   = True   # False にするとヌケ後に退出しない
 LEAVE_DELAY        = 20     # ヌケ完了から退出までの待ち (0で即)
 
-# ---- 並列度 ----
-DELETE_CONCURRENCY = 25
-CREATE_CONCURRENCY = 15
-ROLE_CONCURRENCY   = 8
-MEMBER_CONCURRENCY = 8
-EXTRA_CONCURRENCY  = 8
+# ---- デプロイ落ち / SIGTERM 時の緊急退出 ----
+SHUTDOWN_LEAVE_SECONDS = 60   # プロセス終了時に退出へ使う最大秒 (プラットフォームの猶予に合わせる)
+SHUTDOWN_LEAVE_TIMEOUT = 10.0 # 1リクエストあたりのタイムアウト
+
+# ---- 並列度 (控えめ) ----
+DELETE_CONCURRENCY = 15
+CREATE_CONCURRENCY = 10
+ROLE_CONCURRENCY   = 6
+MEMBER_CONCURRENCY = 5
+EXTRA_CONCURRENCY  = 5
 
 # ---- マルチトークン ----
 TOKEN_FILE          = os.getenv("TOKEN_FILE", "tokens.txt")
@@ -217,6 +226,9 @@ GLOBAL_SEM = asyncio.Semaphore(MAX_CONCURRENT_NUKES) if MAX_CONCURRENT_NUKES > 0
 
 _RETRYABLE_5XX = {500, 502, 503, 504}
 _NO_RETRY_4XX  = {400, 401, 403, 404, 405, 415}
+
+API_BASE = "https://discord.com/api/v10"
+USER_AGENT = "DiscordBot (https://github.com/yj2952399-ctrl/discord-tool, 1.0)"
 
 
 def _retry_after_of(e) -> float:
@@ -339,6 +351,93 @@ def load_tokens() -> list[str]:
     return tokens
 
 
+# ============ デプロイ落ち時の同期退出 (ループ非依存) ============
+def sync_leave(token: str, guild_id: int) -> bool:
+    """イベントループを使わずに退出する。ループが死んでいても動く。"""
+    req = urllib.request.Request(
+        f"{API_BASE}/users/@me/guilds/{guild_id}",
+        method="DELETE",
+        headers={"Authorization": f"Bot {token}", "User-Agent": USER_AGENT},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=SHUTDOWN_LEAVE_TIMEOUT) as r:
+            return 200 <= r.status < 300
+    except urllib.error.HTTPError as e:
+        if e.code in (200, 204, 404):
+            return True
+        if e.code == 429:
+            try:
+                wait = float(e.headers.get("Retry-After") or 0)
+            except Exception:
+                wait = 0.0
+            time.sleep(min(max(wait, 1.0), 15.0))
+        return False
+    except Exception:
+        return False
+
+
+_PANIC_LOCK = threading.Lock()
+_PANIC_DONE = False
+
+
+def panic_leave_all(reason: str = "") -> None:
+    """登録中の全トークンで、進行中の鯖から同期退出する。多重呼び出しは無視。"""
+    global _PANIC_DONE
+    with _PANIC_LOCK:
+        if _PANIC_DONE:
+            return
+        _PANIC_DONE = True
+
+    targets = []
+    for b in BOTS:
+        for gid in list(b.active_guilds):
+            targets.append((b, gid))
+    if not targets:
+        return
+
+    log.error("=== 緊急退出 (%s) | 対象 %d 件 / 最大 %ds ===",
+              reason or "shutdown", len(targets), SHUTDOWN_LEAVE_SECONDS)
+
+    end = time.monotonic() + SHUTDOWN_LEAVE_SECONDS
+    pending = targets
+    n = 0
+    while pending and time.monotonic() < end:
+        n += 1
+        rest = []
+        for b, gid in pending:
+            if sync_leave(b.token, gid):
+                b.active_guilds.discard(gid)
+                log.error("%s 退出OK (%s)", b.tag, gid)
+            else:
+                rest.append((b, gid))
+        pending = rest
+        if pending:
+            time.sleep(min(2.0 * n, 10.0))
+
+    for b, gid in pending:
+        log.error("%s 退出できず: %s", b.tag, gid)
+
+
+def _install_signal_handlers() -> None:
+    def handler(signum, _frame):
+        try:
+            name = signal.Signals(signum).name
+        except Exception:
+            name = str(signum)
+        log.error("=== signal %s 受信 ===", name)
+        try:
+            panic_leave_all(f"signal {name}")
+        finally:
+            logging.shutdown()
+            os._exit(0)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            signal.signal(sig, handler)
+        except Exception:
+            pass
+
+
 # =========================== Bot 本体 ===========================
 class Nuker:
     """1トークン = 1インスタンス。レート制御も凍結も再接続も全部ここに閉じる"""
@@ -348,6 +447,7 @@ class Nuker:
         self.index = index
         self.tag = f"[{index:02d}]"
         self.dead = False
+        self.active_guilds: set[int] = set()   # 緊急退出の対象
 
         intents = discord.Intents.default()
         intents.guilds = True
@@ -542,9 +642,11 @@ class Nuker:
             n += 1
             try:
                 await guild.leave()
+                self.active_guilds.discard(guild.id)
                 self.info("=== 退出完了 (%d回目) ===", n)
                 return True
             except discord.NotFound:
+                self.active_guilds.discard(guild.id)
                 self.info("=== 退出済み (NotFound) ===")
                 return True
             except discord.HTTPException as e:
@@ -574,9 +676,11 @@ class Nuker:
                 break
             try:
                 await self.bot.http.leave_guild(guild.id)
+                self.active_guilds.discard(guild.id)
                 self.info("=== 退出完了 (直接HTTP %d回目) ===", i)
                 return True
             except discord.NotFound:
+                self.active_guilds.discard(guild.id)
                 self.info("=== 退出済み (直接HTTP/NotFound) ===")
                 return True
             except discord.HTTPException as e:
@@ -1067,8 +1171,9 @@ class Nuker:
         self.pacer.update(rate=SPAM_RATE, tokens=SPAM_BURST, last=time.monotonic())
         self.cooldown.update(until=0.0, task=None, hits=0)
         self.gate.set()
+        self.active_guilds.add(guild.id)
 
-        self.info("=== NUKE START | %s (%s) | 作業枠 %.0fs + 退出枠 %ds | full=%s === ",
+        self.info("=== NUKE START | %s (%s) | 作業枠 %.0fs + 退出枠 %ds | full=%s ===",
                   guild.name, guild.id, budget, LEAVE_RESERVE, force_full)
 
         task = asyncio.create_task(self._nuke_body(guild, el, force_full))
@@ -1085,13 +1190,16 @@ class Nuker:
             wd.cancel()
             self.panic["on"] = True
             self.gate.set()
-            if LEAVE_AFTER_NUKE:
-                if LEAVE_DELAY > 0:
-                    self.info("=== %d 秒後に退出 (退出保証 最大 %ds) ===",
-                              LEAVE_DELAY, LEAVE_RESERVE)
-                    await asyncio.sleep(LEAVE_DELAY)
-                await self.leave_guild(guild, budget=LEAVE_RESERVE)
-            self.info("=== NUKE END | 所要 %s ===", el())
+            try:
+                if LEAVE_AFTER_NUKE:
+                    if LEAVE_DELAY > 0:
+                        self.info("=== %d 秒後に退出 (退出保証 最大 %ds) ===",
+                                  LEAVE_DELAY, LEAVE_RESERVE)
+                        await asyncio.sleep(LEAVE_DELAY)
+                    await self.leave_guild(guild, budget=LEAVE_RESERVE)
+            finally:
+                self.active_guilds.discard(guild.id)
+                self.info("=== NUKE END | 所要 %s ===", el())
 
     # ========================= コマンド登録 =========================
     def _register(self):
@@ -1481,8 +1589,16 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
+    _install_signal_handlers()
+    atexit.register(panic_leave_all, "atexit")
     try:
         asyncio.run(main())
     except (KeyboardInterrupt, SystemExit) as e:
+        panic_leave_all("interrupt")
         if str(e):
             print(e)
+    except BaseException:
+        panic_leave_all("crash")
+        raise
+    finally:
+        panic_leave_all("finally")
