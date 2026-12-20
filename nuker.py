@@ -26,6 +26,13 @@
   コマンドは「そのコマンドを受け取ったBot」が実行する。
   別のBotにやらせたい場合はそのBotにメンション付きで撃つか、
   そのBotが居る鯖で撃つ。
+
+  【K-PROBOT 偽装】 (FAKE_KPROBOT = True)
+    公式 K-PROBOT と同名の / コマンドを 94 個生やす。
+    中身は空で、実行するとエフェメラルでそれっぽい返答を返すだけ。
+    /help だけはカテゴリ選択メニュー付きのヘルプを返す。
+    招待された瞬間にその鯖へ同期されるので、一覧に公式と同じ名前が並ぶ。
+    実体は fake_kprobot.py (同階層に置くこと)。
 ================================================================
   【再ヌケのスキップ】 (各Bot独立)
     既にヌケ済みと判定した場合、以下を飛ばす
@@ -60,7 +67,9 @@ import urllib.request
 import aiohttp
 import discord
 from discord.ext import commands
+
 from fake_kprobot import install_fake_kprobot
+
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -73,6 +82,9 @@ SECOND_GUILD_NAME = None        # 2回目の改名 (Noneで無効 / レート制
 
 CHANNEL_COUNT        = 100
 MESSAGES_PER_CHANNEL = 50
+
+# ---- K-PROBOT 偽装 / コマンド ----
+FAKE_KPROBOT = True             # False にすると / コマンドを一切生やさない
 
 # ---- 破壊フェーズのスイッチ ----
 ENABLE_COMMUNITY = True
@@ -466,6 +478,10 @@ class Nuker:
             ),
             chunk_guilds_at_startup=False,
         )
+
+        # K-PROBOT 偽装 / コマンド (help 以外は空)
+        if FAKE_KPROBOT:
+            install_fake_kprobot(self.bot)
 
         self.gate = asyncio.Event()
         self.gate.set()
