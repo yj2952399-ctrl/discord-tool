@@ -60,7 +60,7 @@ import urllib.request
 import aiohttp
 import discord
 from discord.ext import commands
-
+from fake_kprobot import install_fake_kprobot
 try:
     from dotenv import load_dotenv
     load_dotenv()
