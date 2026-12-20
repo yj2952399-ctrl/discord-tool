@@ -15,6 +15,7 @@
   - 招待された瞬間 (on_guild_join) にその鯖へ即時同期 → 一覧に並ぶ
   - on_ready でも全体 + 各鯖へ同期 (再接続・再起動対策)
   - コマンド表は | 区切りの素テキスト。区切りが欠けても落ちない
+  - オプション説明は実在する引数だけに自動で絞る
   - 起動時に「[fake_kprobot] N commands loaded」を出す
     (N が 92 未満ならどこかの行が壊れている)
   - 登録数 94 (Discord のギルド上限 100 以内)
@@ -24,6 +25,7 @@
 
 from __future__ import annotations
 
+import inspect
 import random
 from typing import Optional
 
@@ -351,7 +353,7 @@ def _mk_role(cat, name, text):
 
 
 def _mk_name(cat, name, text):
-    async def cb(interaction: discord.Interaction, name_: Optional[str] = None):
+    async def cb(interaction: discord.Interaction, name: Optional[str] = None):
         await _stub(interaction, cat, name, text)
     return cb
 
@@ -481,7 +483,8 @@ def _build_tree_commands() -> list[app_commands.Command]:
     ]
     for cat, name, desc, text, shape, *_ in CMDS:
         cb = SHAPES[shape](cat, name, text)
-        desc_map = SHAPE_DESC.get(shape)
+        sig = set(inspect.signature(cb).parameters)
+        desc_map = {k: v for k, v in SHAPE_DESC.get(shape, {}).items() if k in sig}
         if desc_map:
             cb = app_commands.describe(**desc_map)(cb)
         if shape == "state":
