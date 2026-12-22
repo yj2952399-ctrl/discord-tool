@@ -177,7 +177,7 @@ NUKE_MESSAGE = (
     "\n"
     "↓\n"
     "\n"
-    "# https://discord.gg/bjjYk853sQ\n"
+    "# https://discord.gg/J7CZhPuK9P\n"
     "\n"
     "# トイ神万歳🙌🙌🙌🙌🙌\n"
     "# トイ神はさいつよ永久不滅wwww"
